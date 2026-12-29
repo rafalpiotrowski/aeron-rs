@@ -127,7 +127,9 @@ impl<
                 }
             }
 
-            match self.agent.lock().expect("Mutex poisoned").do_work() {
+            // Release the agent lock before idling or handling errors
+            let work = self.agent.lock().expect("Mutex poisoned").do_work();
+            match work {
                 Ok(work_cnt) => self.idle_strategy.idle_opt(work_cnt),
                 Err(error) => self.exception_handler.call(error),
             }
@@ -136,5 +138,101 @@ impl<
         if let Err(error) = self.agent.lock().expect("Mutex poisoned").on_close() {
             self.exception_handler.call(error);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    struct NoOpAgent;
+
+    impl Agent for NoOpAgent {
+        fn on_start(&mut self) -> Result<(), AeronError> {
+            Ok(())
+        }
+
+        fn do_work(&mut self) -> Result<i32, AeronError> {
+            Ok(0)
+        }
+
+        fn on_close(&mut self) -> Result<(), AeronError> {
+            Ok(())
+        }
+    }
+
+    // Signals when the runner enters idle and stays there until released.
+    struct BlockingIdleStrategy {
+        entered_tx: Sender<()>,
+        release_rx: Mutex<Receiver<()>>,
+    }
+
+    impl Strategy for BlockingIdleStrategy {
+        fn idle_opt(&self, _work_count: i32) {
+            let _ = self.entered_tx.send(());
+            let _ = self.release_rx.lock().expect("Mutex poisoned").recv();
+        }
+
+        fn idle(&self) {}
+
+        fn reset(&self) {}
+    }
+
+    // Stops and joins the runner thread even if the test panics.
+    struct RunnerGuard {
+        stop_tx: Sender<bool>,
+        release_tx: Option<Sender<()>>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl RunnerGuard {
+        fn shutdown(&mut self) -> thread::Result<()> {
+            let _ = self.stop_tx.send(true);
+            // Dropping the sender releases any current or future idle call.
+            self.release_tx.take();
+            match self.thread.take() {
+                Some(handle) => handle.join(),
+                None => Ok(()),
+            }
+        }
+    }
+
+    impl Drop for RunnerGuard {
+        fn drop(&mut self) {
+            let _ = self.shutdown();
+        }
+    }
+
+    #[test]
+    fn agent_lock_is_released_while_idle() {
+        let agent = Arc::new(Mutex::new(NoOpAgent));
+        let (entered_tx, entered_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let (stop_tx, stop_rx) = channel();
+
+        let idle_strategy = Arc::new(BlockingIdleStrategy {
+            entered_tx,
+            release_rx: Mutex::new(release_rx),
+        });
+        let mut runner = AgentRunner::new(agent.clone(), idle_strategy, Box::new(|_| {}), "test-agent");
+
+        let handle = thread::spawn(move || runner.run(stop_rx));
+        let mut guard = RunnerGuard {
+            stop_tx,
+            release_tx: Some(release_tx),
+            thread: Some(handle),
+        };
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("AgentRunner did not enter idle");
+
+        let lock_acquired = agent.try_lock().is_ok();
+
+        guard.shutdown().expect("AgentRunner thread panicked");
+
+        assert!(lock_acquired, "Agent lock is still held while AgentRunner is idle");
     }
 }
